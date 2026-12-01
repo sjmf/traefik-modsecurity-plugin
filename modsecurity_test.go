@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,4 +223,80 @@ func TestModsecurity_JailExpiryDoesNotHang(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("request after jail expiry did not return: jail lock deadlock")
 	}
+}
+
+func TestModsecurity_BodySpool(t *testing.T) {
+	payload := bytes.Repeat([]byte("upload-chunk-"), 4096)
+
+	newMiddleware := func(t *testing.T, maxBodySize int64, wafSaw, serviceSaw *[]byte, serviceCalled *bool) http.Handler {
+		waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			*wafSaw = body
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(waf.Close)
+
+		service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*serviceCalled = true
+			body, _ := io.ReadAll(r.Body)
+			*serviceSaw = body
+			w.WriteHeader(http.StatusOK)
+		})
+
+		mw, err := New(context.Background(), service, &Config{
+			TimeoutMillis:  2000,
+			ModSecurityUrl: waf.URL,
+			MaxBodySize:    maxBodySize,
+		}, "modsecurity-middleware")
+		if err != nil {
+			t.Fatalf("Failed to create middleware: %v", err)
+		}
+		return mw
+	}
+
+	t.Run("body under cap reaches WAF and backend intact", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		var wafSaw, serviceSaw []byte
+		var serviceCalled bool
+		mw := newMiddleware(t, int64(len(payload)+1), &wafSaw, &serviceSaw, &serviceCalled)
+
+		req := httptest.NewRequest(http.MethodPost, "/upload", bytes.NewReader(payload))
+		rw := httptest.NewRecorder()
+		mw.ServeHTTP(rw, req)
+
+		assert.Equal(t, http.StatusOK, rw.Code)
+		assert.True(t, serviceCalled)
+		assert.Equal(t, payload, wafSaw)
+		assert.Equal(t, payload, serviceSaw)
+	})
+
+	t.Run("body over cap is rejected with 413 and never reaches backend", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		var wafSaw, serviceSaw []byte
+		var serviceCalled bool
+		mw := newMiddleware(t, int64(len(payload)-1), &wafSaw, &serviceSaw, &serviceCalled)
+
+		req := httptest.NewRequest(http.MethodPost, "/upload", bytes.NewReader(payload))
+		rw := httptest.NewRecorder()
+		mw.ServeHTTP(rw, req)
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rw.Code)
+		assert.False(t, serviceCalled)
+		assert.Nil(t, wafSaw)
+	})
+
+	t.Run("temp files are removed after the request", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("TMPDIR", dir)
+		var wafSaw, serviceSaw []byte
+		var serviceCalled bool
+		mw := newMiddleware(t, int64(len(payload)+1), &wafSaw, &serviceSaw, &serviceCalled)
+
+		req := httptest.NewRequest(http.MethodPost, "/upload", bytes.NewReader(payload))
+		mw.ServeHTTP(httptest.NewRecorder(), req)
+
+		leftovers, err := filepath.Glob(filepath.Join(dir, "modsec-body-*"))
+		assert.NoError(t, err)
+		assert.Empty(t, leftovers)
+	})
 }

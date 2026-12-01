@@ -58,6 +58,7 @@ This plugin supports these configuration:
 * `modSecurityUrl`: (**mandatory**) it's the URL for the owasp/modsecurity container.
 * `timeoutMillis`: (optional) timeout in milliseconds for the http client to talk with modsecurity container. (default 2
   seconds)
+* `maxBodySize`: (optional) largest request body, in bytes, that is accepted. Bodies are spooled to a temp file, not held in memory, and larger bodies get `413 Request Entity Too Large`. (default 10 MB)
 * `jailEnabled`:  (optional) 429 jail for repeat offenders (based on threshold settings)
 * `JailTimeDurationSecs`:  (optional) how long a client will be jailed for, in seconds
 * `badRequestsThresholdCount`: (optional) # of 403s a clientIP can trigger from OWASP before being adding to jail

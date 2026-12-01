@@ -2,9 +2,9 @@
 package traefik_modsecurity_plugin
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +19,7 @@ import (
 type Config struct {
 	TimeoutMillis                  int64  `json:"timeoutMillis,omitempty"`
 	ModSecurityUrl                 string `json:"modSecurityUrl,omitempty"`
+	MaxBodySize                    int64  `json:"maxBodySize,omitempty"`
 	JailEnabled                    bool   `json:"jailEnabled,omitempty"`
 	BadRequestsThresholdCount      int    `json:"badRequestsThresholdCount,omitempty"`
 	BadRequestsThresholdPeriodSecs int    `json:"badRequestsThresholdPeriodSecs,omitempty"` // Period in seconds to track attempts
@@ -29,6 +30,7 @@ type Config struct {
 func CreateConfig() *Config {
 	return &Config{
 		TimeoutMillis:                  2000,
+		MaxBodySize:                    10 * 1024 * 1024,
 		JailEnabled:                    false,
 		BadRequestsThresholdCount:      25,
 		BadRequestsThresholdPeriodSecs: 600,
@@ -40,6 +42,7 @@ func CreateConfig() *Config {
 type Modsecurity struct {
 	next                           http.Handler
 	modSecurityUrl                 string
+	maxBodySize                    int64
 	name                           string
 	httpClient                     *http.Client
 	logger                         *log.Logger
@@ -67,6 +70,11 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		timeout = time.Duration(config.TimeoutMillis) * time.Millisecond
 	}
 
+	maxBodySize := config.MaxBodySize
+	if maxBodySize <= 0 {
+		maxBodySize = 10 * 1024 * 1024
+	}
+
 	// dialer is a custom net.Dialer with a specified timeout and keep-alive duration.
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
@@ -90,6 +98,7 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 
 	return &Modsecurity{
 		modSecurityUrl:                 config.ModSecurityUrl,
+		maxBodySize:                    maxBodySize,
 		next:                           next,
 		name:                           name,
 		httpClient:                     &http.Client{Timeout: timeout, Transport: transport},
@@ -118,23 +127,45 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Buffer the body if we want to read it here and send it in the request.
-	body, err := io.ReadAll(req.Body)
+	// Spool the body to a temp file, so uploads don't sit in RAM. It is replayed
+	// to the WAF and then to the backend.
+	bodyFile, bodyLen, err := a.spoolBody(rw, req)
 	if err != nil {
-		a.logger.Printf("fail to read incoming request: %s", err.Error())
-		http.Error(rw, "", http.StatusBadGateway)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			a.logger.Printf("body max limit reached: %s", err.Error())
+			http.Error(rw, "", http.StatusRequestEntityTooLarge)
+		} else {
+			a.logger.Printf("fail to read incoming request: %s", err.Error())
+			http.Error(rw, "", http.StatusBadGateway)
+		}
 		return
 	}
-	req.Body = io.NopCloser(bytes.NewReader(body))
+	defer func() {
+		bodyFile.Close()
+		os.Remove(bodyFile.Name())
+	}()
+
+	replayBody := func() io.ReadCloser {
+		return io.NopCloser(io.NewSectionReader(bodyFile, 0, bodyLen))
+	}
+	req.Body = replayBody()
 
 	// Create a new URL from the raw RequestURI sent by the client
 	url := fmt.Sprintf("%s%s", a.modSecurityUrl, req.RequestURI)
 
-	proxyReq, err := http.NewRequest(req.Method, url, bytes.NewReader(body))
+	proxyReq, err := http.NewRequest(req.Method, url, replayBody())
 	if err != nil {
 		a.logger.Printf("fail to prepare forwarded request: %s", err.Error())
 		http.Error(rw, "", http.StatusBadGateway)
 		return
+	}
+	proxyReq.ContentLength = bodyLen
+	proxyReq.GetBody = func() (io.ReadCloser, error) {
+		return replayBody(), nil
+	}
+	if bodyLen == 0 {
+		proxyReq.Body = http.NoBody
 	}
 
 	// We may want to filter some headers, otherwise we could just use a shallow copy
@@ -160,6 +191,22 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	a.next.ServeHTTP(rw, req)
+}
+
+// spoolBody copies the request body into a temp file, enforcing maxBodySize.
+// The caller owns the returned file and must close and remove it.
+func (a *Modsecurity) spoolBody(rw http.ResponseWriter, req *http.Request) (*os.File, int64, error) {
+	f, err := os.CreateTemp("", "modsec-body-*")
+	if err != nil {
+		return nil, 0, err
+	}
+	n, err := io.Copy(f, http.MaxBytesReader(rw, req.Body, a.maxBodySize))
+	if err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, err
+	}
+	return f, n, nil
 }
 
 func isWebsocket(req *http.Request) bool {
